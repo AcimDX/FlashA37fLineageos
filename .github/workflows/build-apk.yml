@@ -1,1 +1,553 @@
+name: Build Senter A37f APK
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Generate project & build APK
+        run: |
+          set -euo pipefail
+
+          mkdir -p src/id/a37f/torch res/values
+
+          cat <<'EOF' > AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="id.a37f.torch"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="29" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:supportsRtl="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".TorchService" android:exported="false" />
+                  <service
+                      android:name=".TorchTileService"
+                      android:label="@string/tile_label"
+                      android:icon="@drawable/ic_notif_torch"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat <<'EOF' > res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Senter A37f</string>
+              <string name="tile_label">Senter A37f</string>
+          </resources>
+          EOF
+
+          cat <<'EOF' > src/id/a37f/torch/TorchState.java
+          package id.a37f.torch;
+
+          import android.os.Handler;
+          import android.os.Looper;
+          import java.util.concurrent.CopyOnWriteArraySet;
+
+          public final class TorchState {
+              public interface Listener {
+                  void onStateChanged(boolean isOn, String status, String lastError);
+              }
+              private static volatile boolean sIsOn = false;
+              private static volatile String sStatus = "Mati";
+              private static volatile String sLastError = "";
+              private static volatile String sInfo = "";
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static final CopyOnWriteArraySet<Listener> LISTENERS = new CopyOnWriteArraySet<Listener>();
+
+              private TorchState() {}
+              public static boolean isOn() { return sIsOn; }
+              public static String getStatus() { return sStatus; }
+              public static String getLastError() { return sLastError; }
+              public static String getInfo() { return sInfo; }
+              public static void addListener(Listener l) { if (l != null) LISTENERS.add(l); }
+              public static void removeListener(Listener l) { if (l != null) LISTENERS.remove(l); }
+
+              public static void update(boolean isOn, String status, String lastError, String info) {
+                  sIsOn = isOn;
+                  sStatus = status != null ? status : "";
+                  sLastError = lastError != null ? lastError : "";
+                  if (info != null) sInfo = info;
+                  final boolean on = sIsOn;
+                  final String st = sStatus;
+                  final String err = sLastError;
+                  MAIN.post(new Runnable() {
+                      @Override public void run() {
+                          for (Listener l : LISTENERS) l.onStateChanged(on, st, err);
+                      }
+                  });
+              }
+          }
+          EOF
+
+          cat <<'EOF' > src/id/a37f/torch/TorchService.java
+          package id.a37f.torch;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.SurfaceTexture;
+          import android.hardware.Camera;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import java.util.List;
+
+          @SuppressWarnings("deprecation")
+          public class TorchService extends Service {
+              public static final String ACTION_START = "id.a37f.torch.ACTION_START";
+              public static final String ACTION_STOP = "id.a37f.torch.ACTION_STOP";
+              public static final String EXTRA_MODE_ALT = "extra_mode_alt";
+              private static final String CHANNEL_ID = "senter_a37f_channel";
+              private static final int NOTIF_ID = 1001;
+
+              private Camera mCamera;
+              private SurfaceTexture mSurfaceTexture;
+              private PowerManager.WakeLock mWakeLock;
+              private boolean mInForeground = false;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Layanan Senter", NotificationManager.IMPORTANCE_LOW);
+                      ch.setShowBadge(false);
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  String action = (intent != null && intent.getAction() != null) ? intent.getAction() : ACTION_START;
+                  boolean altMode = intent != null && intent.getBooleanExtra(EXTRA_MODE_ALT, false);
+                  if (ACTION_STOP.equals(action)) {
+                      stopTorchAndSelf("Mati", "");
+                      return START_NOT_STICKY;
+                  }
+                  ensureForeground("Menyalakan senter...");
+                  if (mCamera != null && TorchState.isOn()) {
+                      ensureForeground("Senter aktif • Layar boleh dimatikan");
+                      return START_NOT_STICKY;
+                  }
+                  startTorch(altMode);
+                  return START_NOT_STICKY;
+              }
+
+              private void ensureForeground(String text) {
+                  int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+                  PendingIntent openPi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), piFlags);
+                  Intent stopI = new Intent(this, TorchService.class).setAction(ACTION_STOP);
+                  PendingIntent stopPi = PendingIntent.getService(this, 1, stopI, piFlags);
+                  Notification.Builder b = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                          ? new Notification.Builder(this, CHANNEL_ID)
+                          : new Notification.Builder(this).setPriority(Notification.PRIORITY_LOW);
+                  Notification n = b.setSmallIcon(R.drawable.ic_notif_torch)
+                          .setContentTitle("Senter A37f")
+                          .setContentText(text)
+                          .setContentIntent(openPi)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .addAction(0, "MATIKAN", stopPi)
+                          .build();
+                  if (!mInForeground) {
+                      startForeground(NOTIF_ID, n);
+                      mInForeground = true;
+                  } else {
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) nm.notify(NOTIF_ID, n);
+                  }
+              }
+
+              private void startTorch(boolean altMode) {
+                  TorchState.update(false, "Membuka Camera API 1...", "", null);
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null && mWakeLock == null) {
+                          mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SenterA37f::Lock");
+                          mWakeLock.setReferenceCounted(false);
+                      }
+                      if (mWakeLock != null && !mWakeLock.isHeld()) mWakeLock.acquire(7200000L);
+                  } catch (Throwable ignored) {}
+
+                  StringBuilder info = new StringBuilder();
+                  try {
+                      int camId = 0;
+                      Camera.CameraInfo ci = new Camera.CameraInfo();
+                      for (int i = 0; i < Camera.getNumberOfCameras(); i++) {
+                          Camera.getCameraInfo(i, ci);
+                          if (ci.facing == Camera.CameraInfo.CAMERA_FACING_BACK) { camId = i; break; }
+                      }
+                      info.append("Kamera ID: ").append(camId);
+                      releaseCameraOnly();
+                      mCamera = Camera.open(camId);
+                      if (mCamera == null) throw new RuntimeException("Camera.open null");
+                      mCamera.setErrorCallback(new Camera.ErrorCallback() {
+                          @Override public void onError(int error, Camera camera) {
+                              stopTorchAndSelf("Mati (Camera Error)", "Error code: " + error);
+                          }
+                      });
+                      Camera.Parameters params = mCamera.getParameters();
+                      List<String> modes = params.getSupportedFlashModes();
+                      info.append("\nFlash modes: ").append(modes != null ? modes.toString() : "null");
+                      try {
+                          Camera.Parameters tuned = mCamera.getParameters();
+                          List<Camera.Size> sizes = tuned.getSupportedPreviewSizes();
+                          if (sizes != null && !sizes.isEmpty()) {
+                              Camera.Size best = sizes.get(0);
+                              for (Camera.Size s : sizes) {
+                                  if ((long) s.width * s.height < (long) best.width * best.height) best = s;
+                              }
+                              tuned.setPreviewSize(best.width, best.height);
+                              info.append("\nPreview: ").append(best.width).append("x").append(best.height);
+                          }
+                          List<int[]> fpsList = tuned.getSupportedPreviewFpsRange();
+                          if (fpsList != null && !fpsList.isEmpty()) {
+                              int[] bestFps = fpsList.get(0);
+                              for (int[] r : fpsList) {
+                                  if (r[1] < bestFps[1] || (r[1] == bestFps[1] && r[0] < bestFps[0])) bestFps = r;
+                              }
+                              tuned.setPreviewFpsRange(bestFps[0], bestFps[1]);
+                              info.append("\nFPS: ").append(bestFps[0] / 1000).append("-").append(bestFps[1] / 1000);
+                          }
+                          mCamera.setParameters(tuned);
+                      } catch (Throwable ignored) {
+                          info.append("\nPreview/FPS: bawaan HAL");
+                      }
+
+                      params = mCamera.getParameters();
+                      mSurfaceTexture = new SurfaceTexture(10);
+                      if (!altMode) {
+                          params.setFlashMode(Camera.Parameters.FLASH_MODE_TORCH);
+                          mCamera.setParameters(params);
+                          mCamera.setPreviewTexture(mSurfaceTexture);
+                          mCamera.startPreview();
+                          info.append("\nUrutan: Torch -> Preview");
+                      } else {
+                          mCamera.setPreviewTexture(mSurfaceTexture);
+                          mCamera.startPreview();
+                          Camera.Parameters after = mCamera.getParameters();
+                          after.setFlashMode(Camera.Parameters.FLASH_MODE_TORCH);
+                          mCamera.setParameters(after);
+                          info.append("\nUrutan: Preview -> Torch");
+                      }
+                      TorchState.update(true, "AKTIF • Layar boleh dimatikan", "", info.toString());
+                      ensureForeground("Senter aktif • Ketuk MATIKAN untuk berhenti");
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) TorchTileService.requestTileSync(this);
+                  } catch (Throwable t) {
+                      TorchState.update(false, "Gagal menyalakan senter", t.getClass().getSimpleName() + ": " + t.getMessage(), info.toString());
+                      releaseCameraOnly();
+                      if (mWakeLock != null && mWakeLock.isHeld()) try { mWakeLock.release(); } catch (Throwable ignored) {}
+                      if (mInForeground) { stopForeground(true); mInForeground = false; }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) TorchTileService.requestTileSync(this);
+                      stopSelf();
+                  }
+              }
+
+              private void stopTorchAndSelf(String status, String err) {
+                  releaseCameraOnly();
+                  if (mWakeLock != null && mWakeLock.isHeld()) try { mWakeLock.release(); } catch (Throwable ignored) {}
+                  TorchState.update(false, status, err, null);
+                  if (mInForeground) { stopForeground(true); mInForeground = false; }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) TorchTileService.requestTileSync(this);
+                  stopSelf();
+              }
+
+              private void releaseCameraOnly() {
+                  if (mCamera != null) {
+                      try { Camera.Parameters p = mCamera.getParameters(); p.setFlashMode(Camera.Parameters.FLASH_MODE_OFF); mCamera.setParameters(p); } catch (Throwable ignored) {}
+                      try { mCamera.stopPreview(); } catch (Throwable ignored) {}
+                      try { mCamera.setErrorCallback(null); } catch (Throwable ignored) {}
+                      try { mCamera.release(); } catch (Throwable ignored) {}
+                      mCamera = null;
+                  }
+                  if (mSurfaceTexture != null) { try { mSurfaceTexture.release(); } catch (Throwable ignored) {} mSurfaceTexture = null; }
+              }
+
+              @Override public void onDestroy() { stopTorchAndSelf("Mati", ""); super.onDestroy(); }
+              @Override public IBinder onBind(Intent intent) { return null; }
+
+              public static void start(Context ctx, boolean altMode) {
+                  Intent i = new Intent(ctx, TorchService.class).setAction(ACTION_START).putExtra(EXTRA_MODE_ALT, altMode);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i); else ctx.startService(i);
+              }
+              public static void stop(Context ctx) { ctx.startService(new Intent(ctx, TorchService.class).setAction(ACTION_STOP)); }
+          }
+          EOF
+
+          cat <<'EOF' > src/id/a37f/torch/TorchTileService.java
+          package id.a37f.torch;
+
+          import android.Manifest;
+          import android.annotation.TargetApi;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+
+          @TargetApi(Build.VERSION_CODES.N)
+          public class TorchTileService extends TileService {
+              @Override public void onStartListening() { super.onStartListening(); syncTile(); }
+              @Override public void onClick() {
+                  super.onClick();
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      startActivityAndCollapse(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      return;
+                  }
+                  if (TorchState.isOn()) TorchService.stop(this);
+                  else TorchService.start(this, getSharedPreferences("prefs", MODE_PRIVATE).getBoolean("alt_mode", false));
+                  syncTile();
+              }
+              private void syncTile() {
+                  Tile t = getQsTile();
+                  if (t != null) { t.setLabel("Senter A37f"); t.setState(TorchState.isOn() ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE); t.updateTile(); }
+              }
+              public static void requestTileSync(Context ctx) {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) try { requestListeningState(ctx, new ComponentName(ctx, TorchTileService.class)); } catch (Throwable ignored) {}
+              }
+          }
+          EOF
+
+          cat <<'EOF' > src/id/a37f/torch/MainActivity.java
+          package id.a37f.torch;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.CompoundButton;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity implements TorchState.Listener {
+              private Button mBtn;
+              private TextView mStatus, mDetail;
+              private CheckBox mAlt;
+              private SharedPreferences mPrefs;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  mPrefs = getSharedPreferences("prefs", MODE_PRIVATE);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                      getWindow().setStatusBarColor(Color.parseColor("#0B0B0D"));
+                      getWindow().setNavigationBarColor(Color.parseColor("#0B0B0D"));
+                  }
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor("#0B0B0D"));
+                  sv.setFillViewport(true);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setPadding(dp(24), dp(36), dp(24), dp(28));
+
+                  TextView title = new TextView(this);
+                  title.setText("Senter A37f");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  root.addView(title);
+
+                  mBtn = new Button(this);
+                  mBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+                  mBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  mBtn.setAllCaps(false);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(190), dp(190));
+                  lp.topMargin = dp(28);
+                  lp.bottomMargin = dp(24);
+                  root.addView(mBtn, lp);
+                  mBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (TorchState.isOn()) { TorchService.stop(MainActivity.this); return; }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                              requestPermissions(new String[]{Manifest.permission.CAMERA}, 101);
+                              return;
+                          }
+                          TorchService.start(MainActivity.this, mAlt.isChecked());
+                      }
+                  });
+
+                  mStatus = new TextView(this);
+                  mStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                  mStatus.setTypeface(Typeface.DEFAULT_BOLD);
+                  mStatus.setGravity(Gravity.CENTER);
+                  root.addView(mStatus);
+
+                  mAlt = new CheckBox(this);
+                  mAlt.setText("Mode alternatif (Preview dulu baru Torch)");
+                  mAlt.setTextColor(Color.parseColor("#E0E0E0"));
+                  mAlt.setChecked(mPrefs.getBoolean("alt_mode", false));
+                  mAlt.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                      @Override public void onCheckedChanged(CompoundButton b, boolean c) { mPrefs.edit().putBoolean("alt_mode", c).apply(); }
+                  });
+                  LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  clp.topMargin = dp(20);
+                  clp.bottomMargin = dp(16);
+                  root.addView(mAlt, clp);
+
+                  mDetail = new TextView(this);
+                  mDetail.setTextColor(Color.parseColor("#B0BEC5"));
+                  mDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  mDetail.setTypeface(Typeface.MONOSPACE);
+                  mDetail.setTextIsSelectable(true);
+                  mDetail.setPadding(dp(14), dp(12), dp(14), dp(12));
+                  GradientDrawable box = new GradientDrawable();
+                  box.setColor(Color.parseColor("#16161A"));
+                  box.setCornerRadius(dp(10));
+                  box.setStroke(dp(1), Color.parseColor("#2C2C34"));
+                  mDetail.setBackground(box);
+                  root.addView(mDetail, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  sv.addView(root);
+                  setContentView(sv);
+                  render(TorchState.isOn(), TorchState.getStatus(), TorchState.getLastError());
+              }
+
+              @Override protected void onResume() { super.onResume(); TorchState.addListener(this); render(TorchState.isOn(), TorchState.getStatus(), TorchState.getLastError()); }
+              @Override protected void onPause() { TorchState.removeListener(this); super.onPause(); }
+              @Override public void onStateChanged(boolean isOn, String st, String err) { render(isOn, st, err); }
+
+              @Override
+              public void onRequestPermissionsResult(int req, String[] p, int[] g) {
+                  if (req == 101 && g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED) TorchService.start(this, mAlt.isChecked());
+                  else Toast.makeText(this, "Izin Kamera wajib diaktifkan.", Toast.LENGTH_LONG).show();
+              }
+
+              private void render(boolean isOn, String st, String err) {
+                  GradientDrawable c = new GradientDrawable();
+                  c.setShape(GradientDrawable.OVAL);
+                  c.setColor(Color.parseColor(isOn ? "#FFB300" : "#1E1E24"));
+                  c.setStroke(dp(4), Color.parseColor(isOn ? "#FFE082" : "#3E3E4A"));
+                  mBtn.setBackground(c);
+                  mBtn.setText(isOn ? "MATIKAN\nSENTER" : "NYALAKAN\nSENTER");
+                  mBtn.setTextColor(isOn ? Color.BLACK : Color.WHITE);
+                  mStatus.setTextColor(Color.parseColor(isOn ? "#FFD54F" : (err.isEmpty() ? "#CFD8DC" : "#EF5350")));
+                  mStatus.setText(st);
+                  String info = TorchState.getInfo();
+                  mDetail.setText((info.isEmpty() ? "Siap digunakan." : info) + (err.isEmpty() ? "" : "\n\nERROR: " + err));
+              }
+
+              private int dp(int v) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics())); }
+          }
+          EOF
+
+          python3 - <<'PY'
+          import os, struct, zlib
+          def save_png(path, w, h, rows):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              raw = b"".join(b"\x00" + bytes(r) for r in rows)
+              ch = lambda t, d: struct.pack("!I", len(d)) + t + d + struct.pack("!I", zlib.crc32(t + d) & 0xffffffff)
+              ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+              with open(path, "wb") as f:
+                  f.write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", ihdr) + ch(b"IDAT", zlib.compress(raw, 9)) + ch(b"IEND", b""))
+
+          for d, sz in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144)]:
+              rows = []
+              for y in range(sz):
+                  row = bytearray()
+                  for x in range(sz):
+                      nx, ny = x / sz, y / sz
+                      dx = abs(nx - 0.5)
+                      if dx > 0.44 or abs(ny - 0.5) > 0.44: c = (0,0,0,0)
+                      elif dx > 0.40 or abs(ny - 0.5) > 0.40: c = (255,179,0,255)
+                      elif 0.32 <= ny <= 0.45 and dx <= 0.16 - (ny - 0.32) * 0.38: c = (255,179,0,255)
+                      elif 0.45 < ny <= 0.80 and dx <= 0.09: c = (245,245,245,255)
+                      else: c = (24,24,28,255)
+                      row.extend(c)
+                  rows.append(row)
+              save_png(f"res/mipmap-{d}/ic_launcher.png", sz, sz, rows)
+
+          for d, sz in [("mdpi", 24), ("hdpi", 36), ("xhdpi", 48), ("xxhdpi", 72)]:
+              rows = []
+              for y in range(sz):
+                  row = bytearray()
+                  for x in range(sz):
+                      nx, ny = x / sz, y / sz
+                      dx = abs(nx - 0.5)
+                      on = (0.30 <= ny <= 0.46 and dx <= 0.20 - (ny - 0.30) * 0.42) or (0.47 <= ny <= 0.88 and dx <= 0.11)
+                      row.extend((255,255,255,255) if on else (0,0,0,0))
+                  rows.append(row)
+              save_png(f"res/drawable-{d}/ic_notif_torch.png", sz, sz, rows)
+          PY
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ANDROID_JAR="$(find "$SDK/platforms" -maxdepth 2 -name android.jar | sort -V | tail -n 1)"
+          BUILD_TOOLS="$(find "$SDK/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          echo "ANDROID_JAR=$ANDROID_JAR"
+          echo "BUILD_TOOLS=$BUILD_TOOLS"
+
+          OUT="build"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/compiled" "$OUT/gen" "$OUT/classes" "$OUT/dex"
+
+          "$BUILD_TOOLS/aapt2" compile --dir res -o "$OUT/compiled/res.zip"
+          "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml --java "$OUT/gen" --min-sdk-version 21 --target-sdk-version 29 --version-code 1 --version-name "1.0" -o "$OUT/unsigned.apk" "$OUT/compiled/res.zip"
+          find src "$OUT/gen" -name "*.java" > "$OUT/sources.txt"
+          javac -encoding UTF-8 -source 1.8 -target 1.8 -bootclasspath "$ANDROID_JAR" -d "$OUT/classes" @"$OUT/sources.txt"
+          find "$OUT/classes" -name "*.class" -print0 | xargs -0 "$BUILD_TOOLS/d8" --min-api 21 --lib "$ANDROID_JAR" --output "$OUT/dex"
+          python3 -c 'import zipfile; z=zipfile.ZipFile("build/unsigned.apk","a",zipfile.ZIP_DEFLATED); z.write("build/dex/classes.dex","classes.dex"); z.close()'
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+          keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SenterA37f,O=Local,C=ID" >/dev/null 2>&1
+          "$BUILD_TOOLS/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --v1-signing-enabled true --v2-signing-enabled true --out "$OUT/SenterA37f-v1.0.apk" "$OUT/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify "$OUT/SenterA37f-v1.0.apk"
+          ls -lh "$OUT/SenterA37f-v1.0.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SenterA37f-v1.0-apk
+          path: build/SenterA37f-v1.0.apk
